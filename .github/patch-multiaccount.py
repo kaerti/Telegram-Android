@@ -25,6 +25,18 @@
 # 代价：TA 只认前 4 个槽，槽 >=4 的账号 TA 不预加载配置，高槽上
 # TA 功能是否完整需实测。
 #
+# native 侧必须同步扩容（2026-12-23 run #7 崩溃定罪，见
+# RUN7-CRASH-AUDIT.md）：Java 逐槽 native 调用循环（setLangCode/
+# setRegId/setSystemLangCode/setProxySettings）按内部常量走到
+# account=5..9，而 native tgnet/Defines.h 的 MAX_ACCOUNT_COUNT 宏
+# 只有 5，jniEnv[5] 等静态数组越界写堆，ART 堆损坏随机崩溃
+# （implicit suspend check / GC 栈遍历野指针），与 TA 无关。
+# 所以本补丁同时改 native 两处：Defines.h 宏 5 -> 10（jni 内引用
+# 全走宏：jniEnv 数组声明/定义、TgNetWrapper delegate 初始化循环，
+# 2026-12-23 全仓核查仅此 4 处）；ConnectionsManager::getInstance
+# 是写死 switch 0..4 + default 返回 instance4，不走宏，必须补
+# case 5..9，否则高槽账号全部落到 instance4 共用一条连接。
+#
 # 另外删掉三个添加入口的 Premium 预留判断（无 Premium 时扣掉
 # MAX-DEFAULT 个空槽并弹 LimitReachedBottomSheet），使 10 个槽位全部
 # 免费可用；资料页的 Premium 宣传文案行一并去掉，getMaxAccountCount()
@@ -209,4 +221,56 @@ s = replace_once(
     'UserConfig getMaxAccountCount')
 write(path, s)
 print('patched UserConfig.java')
+
+# ---------- 5. native: Defines.h 宏 5 -> 10，getInstance 补 case 5..9 ----------
+# Java 循环上限已扩到 10，native 不同步扩容就是越界写堆（见文件头）。
+path = os.path.join(ROOT, 'TMessagesProj/jni/tgnet/Defines.h')
+s = read(path)
+assert_absent(s, '[multiaccount]', 'Defines.h')
+s = replace_once(
+    s,
+    '#define MAX_ACCOUNT_COUNT 5\n',
+    '#define MAX_ACCOUNT_COUNT 10 // [multiaccount] 与 Java 内部槽位数一致，原官方值 5\n',
+    'Defines.h MAX_ACCOUNT_COUNT')
+write(path, s)
+print('patched tgnet/Defines.h')
+
+path = os.path.join(ROOT, 'TMessagesProj/jni/tgnet/ConnectionsManager.cpp')
+s = read(path)
+assert_absent(s, '[multiaccount]', 'ConnectionsManager.cpp')
+s = replace_once(
+    s,
+    '        case 4:\n'
+    '        default:\n'
+    '            static ConnectionsManager instance4(4);\n'
+    '            return instance4;\n',
+    '        case 4: {\n'
+    '            static ConnectionsManager instance4(4);\n'
+    '            return instance4;\n'
+    '        }\n'
+    '        // [multiaccount] 高槽账号各有独立 native 实例，原官方 switch 只到 4\n'
+    '        case 5: {\n'
+    '            static ConnectionsManager instance5(5);\n'
+    '            return instance5;\n'
+    '        }\n'
+    '        case 6: {\n'
+    '            static ConnectionsManager instance6(6);\n'
+    '            return instance6;\n'
+    '        }\n'
+    '        case 7: {\n'
+    '            static ConnectionsManager instance7(7);\n'
+    '            return instance7;\n'
+    '        }\n'
+    '        case 8: {\n'
+    '            static ConnectionsManager instance8(8);\n'
+    '            return instance8;\n'
+    '        }\n'
+    '        case 9:\n'
+    '        default: {\n'
+    '            static ConnectionsManager instance9(9);\n'
+    '            return instance9;\n'
+    '        }\n',
+    'ConnectionsManager getInstance cases 5-9')
+write(path, s)
+print('patched tgnet/ConnectionsManager.cpp')
 print('ALL PATCHES OK')
