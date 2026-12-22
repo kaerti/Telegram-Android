@@ -137,6 +137,22 @@ jobs:
           python3 .github/patch-folder-popup.py
           grep -q "folder-popup" TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
 
+      # 10 个账号：MAX_ACCOUNT_COUNT 4->10 + 删添加入口 Premium 预留。
+      # 补丁脚本在 .github/patch-multiaccount.py，锚点断言失效即构建失败。
+      - name: 注入 10 账号补丁
+        run: |
+          python3 .github/patch-multiaccount.py
+          grep -q "MAX_ACCOUNT_COUNT = 10" TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
+
+      # 消息屏蔽：关键词 + 指定用户，显示层隐藏 + 通知遮罩，规则只存本地。
+      # 补丁脚本在 .github/patch-shield.py，锚点断言失效即构建失败。
+      - name: 注入消息屏蔽补丁
+        run: |
+          python3 .github/patch-shield.py
+          grep -q "KaertiShield" TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+          test -f TMessagesProj/src/main/java/org/telegram/messenger/KaertiShield.java
+          test -f TMessagesProj/src/main/java/org/telegram/ui/KaertiShieldActivity.java
+
       - name: 构建主版 APK
         env:
           INIT_SCRIPT: ${{ runner.temp }}/no-minify.init.gradle
