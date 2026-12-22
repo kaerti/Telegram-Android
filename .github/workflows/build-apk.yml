@@ -60,7 +60,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/CMakeLists.txt') }}
           restore-keys: |
             ccache-${{ runner.os }}-ndk27.2-
 
@@ -130,6 +130,13 @@ jobs:
           }
           GROOVY
 
+      # 「加入会话分组」横幅：构建期注入源码补丁（锚点断言，失效即构建失败）。
+      # 仓库源码与上游保持一致，Sync fork 不冲突；补丁脚本在 .github/patch-folder-popup.py。
+      - name: 注入加入会话分组横幅补丁
+        run: |
+          python3 .github/patch-folder-popup.py
+          grep -q "folder-popup" TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+
       - name: 构建主版 APK
         env:
           INIT_SCRIPT: ${{ runner.temp }}/no-minify.init.gradle
@@ -150,7 +157,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/CMakeLists.txt') }}
 
       - name: 打包产物
         id: pkg
