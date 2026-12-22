@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# 「10 个账号登录」的 CI 构建期源码注入（原理见 turrit-multiaccount 逆向报告）。
+# 「10 个账号登录」的 CI 构建期源码注入（原理见 turrit-multiaccount 逆向报告，
+# 与 TAuxiliary 共存的机理见 TA-MULTIACCOUNT-CONFLICT.md 的 A 方案）。
 #
 # 用法: python3 patch-multiaccount.py [仓库根目录，默认当前目录]
 #
@@ -8,19 +9,51 @@
 # （上游改了这块代码）时脚本以非零码退出让构建失败，绝不静默跳过。
 #
 # 官方多账号是槽位数组架构：UserConfig.MAX_ACCOUNT_COUNT 决定槽位数，
-# 29 个按账号分的单例数组、存储目录（files/accountN/）、通知 id/组/channel
-# 后缀、推送 other_uids 遍历全部以它为界。改常量 4->10 全量重编即扩容，
-# 第 4-10 个账号与前几个走同一套路径（Turrit 即如此实现）。
+# 按账号分的单例数组、存储目录（files/accountN/）、通知 id/组/channel
+# 后缀、推送 other_uids 遍历全部以它为界。
+#
+# 但字段值本身不能改成 10：TAuxiliary Beta 启动期反射读
+# MAX_ACCOUNT_COUNT 并按它遍历账号槽，它对官方宿主的整条路径按官方
+# 上限 4 写和测，读到 10 打开即闪退（2026-12-22 二分实测：仅横幅版
+# +TA 不崩，加 10 账号版 +TA 崩）。所以本补丁：
+#   - MAX_ACCOUNT_COUNT 保持官方 4、MAX_ACCOUNT_DEFAULT_COUNT 保持 3，
+#     给 TA 反射读，遍历回到它测过的官方路径；
+#   - 新增 MAX_ACCOUNT_COUNT_INTERNAL = 10，宿主内部扩容走它；
+#   - 全仓 Java 源码除字段声明行外，MAX_ACCOUNT_COUNT 引用全部替换为
+#     MAX_ACCOUNT_COUNT_INTERNAL（计数断言，见下方 EXPECTED_*），
+#     数组/循环/目录/通知/推送遍历全部按 10 走，数据隔离不变。
+# 代价：TA 只认前 4 个槽，槽 >=4 的账号 TA 不预加载配置，高槽上
+# TA 功能是否完整需实测。
+#
 # 另外删掉三个添加入口的 Premium 预留判断（无 Premium 时扣掉
-# MAX-DEFAULT 个空槽并弹 LimitReachedBottomSheet），使 10 个槽位全部免费可用；
-# 资料页的 Premium 宣传文案行一并去掉，getMaxAccountCount() 改为返回 10，
-# 避免文案数字与实际不一致。设置搜索里的添加入口（ProfileActivity）
-# 本来就没有 Premium 检查，扩容后自动可用，无需改动。
+# MAX-DEFAULT 个空槽并弹 LimitReachedBottomSheet），使 10 个槽位全部
+# 免费可用；资料页的 Premium 宣传文案行一并去掉，getMaxAccountCount()
+# 改为返回内部常量，避免文案数字与实际不一致。设置搜索里的添加入口
+# （ProfileActivity）本来就没有 Premium 检查，扩容后自动可用，无需改动。
 import os
+import re
 import sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else '.'
 JAVA = os.path.join(ROOT, 'TMessagesProj/src/main/java/org/telegram')
+
+# 全仓替换的计数断言（基线：上游 13.4.6/7421，4a0740dc）。
+# 上游原文共 167 处 \bMAX_ACCOUNT_COUNT\b / 85 个 Java 文件，扣除：
+# 字段声明行 1 处、注释行 2 处（CacheControlActivity、
+# LanguageSelectActivity 各 1 处已注释掉的循环，不替换）、
+# 三个添加入口随 Premium 预留块删除的 3 处，应替换 161 处 / 83 文件。
+# 上游增删引用时计数变化，构建直接失败提醒人工核对，绝不静默漏改
+# （漏改一处就是该处按 4 走，可能截断高槽账号）。
+EXPECTED_REPLACEMENTS = 161
+EXPECTED_FILES = 83
+# 替换后残留的 \bMAX_ACCOUNT_COUNT\b 只应剩声明行 + 2 处注释 = 3。
+EXPECTED_RESIDUAL = 3
+
+# 词边界确保不误伤 MAX_ACCOUNT_DEFAULT_COUNT（下划线是词字符，
+# \bMAX_ACCOUNT_COUNT\b 不会匹配 MAX_ACCOUNT_DEFAULT_COUNT，
+# 也不会匹配替换后的 MAX_ACCOUNT_COUNT_INTERNAL）。
+PATTERN = re.compile(r'\bMAX_ACCOUNT_COUNT\b')
+DECLARATION = '    public final static int MAX_ACCOUNT_COUNT = 4;'
 
 
 def read(path):
@@ -45,32 +78,11 @@ def assert_absent(text, marker, label):
         raise SystemExit(f'补丁失败 [{label}]: 已存在标记 {marker!r}，疑似重复打补丁')
 
 
-# ---------- 1. UserConfig: 槽位数 4 -> 10，文案函数返回 10 ----------
-path = os.path.join(JAVA, 'messenger/UserConfig.java')
-s = read(path)
-assert_absent(s, '[multiaccount]', 'UserConfig')
-s = replace_once(
-    s,
-    '    public final static int MAX_ACCOUNT_DEFAULT_COUNT = 3;\n'
-    '    public final static int MAX_ACCOUNT_COUNT = 4;\n',
-    '    public final static int MAX_ACCOUNT_DEFAULT_COUNT = 10; // [multiaccount] 与槽位数一致，不预留 Premium 槽位\n'
-    '    public final static int MAX_ACCOUNT_COUNT = 10; // [multiaccount] 官方为 4，扩到 10 个账号\n',
-    'UserConfig constants')
-s = replace_once(
-    s,
-    '    public static int getMaxAccountCount() {\n'
-    '        return hasPremiumOnAccounts() ? 5 : 3;\n'
-    '    }\n',
-    '    public static int getMaxAccountCount() {\n'
-    '        return MAX_ACCOUNT_COUNT; // [multiaccount] 文案数字与实际槽位数一致\n'
-    '    }\n',
-    'UserConfig getMaxAccountCount')
-write(path, s)
-print('patched UserConfig.java')
-
-# ---------- 2. 三个添加入口: 删 Premium 预留判断 ----------
-# MainTabsActivity（底栏头像长按账号选择器）与 LogoutActivity 缩进相同，
-# 区别只在弹 LimitReachedBottomSheet 的写法；UserInfoActivity（资料页）缩进少一级。
+# ---------- 1. 三个添加入口: 删 Premium 预留判断 ----------
+# 先做这步：被删块里各含 1 处 MAX_ACCOUNT_COUNT 引用，随块删除，
+# 不进后面的全仓替换计数。MainTabsActivity（底栏头像长按账号选择器）
+# 与 LogoutActivity 缩进相同，区别只在弹 LimitReachedBottomSheet 的
+# 写法；UserInfoActivity（资料页）缩进少一级。
 ENTRANCES = [
     ('ui/MainTabsActivity.java', '                ', 'showDialog(new LimitReachedBottomSheet(this, getContext(), TYPE_ACCOUNTS, currentAccount, null));'),
     ('ui/UserInfoActivity.java', '            ', 'showDialog(new LimitReachedBottomSheet(this, getContext(), TYPE_ACCOUNTS, currentAccount, null));'),
@@ -107,7 +119,7 @@ for rel, ind, sheet_line in ENTRANCES:
     write(path, s)
     print(f'patched {rel}')
 
-# ---------- 3. UserInfoActivity: 去掉「开通 Premium 加更多账号」宣传行 ----------
+# ---------- 2. UserInfoActivity: 去掉「开通 Premium 加更多账号」宣传行 ----------
 # 10 个槽位已免费，再显示 AddAccountInfo 宣传文案会误导；改为普通 shadow 分隔。
 path = os.path.join(JAVA, 'ui/UserInfoActivity.java')
 s = read(path)
@@ -120,4 +132,74 @@ s = replace_once(
     'UserInfoActivity premium promo')
 write(path, s)
 print('patched UserInfoActivity.java (promo)')
+
+# ---------- 3. 全仓 Java: MAX_ACCOUNT_COUNT -> MAX_ACCOUNT_COUNT_INTERNAL ----------
+# 跳过字段声明行与整行注释（// 或 * 开头）；字符串字面量里没有同名
+# 文本（基线已逐处核对），若上游新增，计数断言会先失败提醒人工判断。
+total_replaced = 0
+files_changed = 0
+for dirpath, dirnames, filenames in os.walk(ROOT):
+    dirnames[:] = [d for d in dirnames if d not in ('.git', 'build')]
+    for name in filenames:
+        if not name.endswith('.java'):
+            continue
+        path = os.path.join(dirpath, name)
+        s = read(path)
+        if 'MAX_ACCOUNT_COUNT_INTERNAL' in s:
+            raise SystemExit(f'补丁失败 [全仓替换]: {path} 已含 MAX_ACCOUNT_COUNT_INTERNAL，疑似重复打补丁')
+        out_lines = []
+        replaced_here = 0
+        for line in s.splitlines(keepends=True):
+            stripped = line.strip()
+            if line.rstrip('\r\n') == DECLARATION or stripped.startswith('//') or stripped.startswith('*'):
+                out_lines.append(line)
+                continue
+            new_line, n = PATTERN.subn('MAX_ACCOUNT_COUNT_INTERNAL', line)
+            replaced_here += n
+            out_lines.append(new_line)
+        if replaced_here:
+            write(path, ''.join(out_lines))
+            total_replaced += replaced_here
+            files_changed += 1
+print(f'全仓替换: {total_replaced} 处 / {files_changed} 文件')
+if total_replaced != EXPECTED_REPLACEMENTS or files_changed != EXPECTED_FILES:
+    raise SystemExit(
+        f'补丁失败 [全仓替换计数]: 实际 {total_replaced} 处 / {files_changed} 文件，'
+        f'预期 {EXPECTED_REPLACEMENTS} 处 / {EXPECTED_FILES} 文件，上游引用已增删，需人工核对后更新计数')
+
+# 残留断言: 只剩声明行 + 2 处注释
+residual = 0
+for dirpath, dirnames, filenames in os.walk(ROOT):
+    dirnames[:] = [d for d in dirnames if d not in ('.git', 'build')]
+    for name in filenames:
+        if name.endswith('.java'):
+            residual += len(PATTERN.findall(read(os.path.join(dirpath, name))))
+print(f'残留 MAX_ACCOUNT_COUNT: {residual} 处（声明行 + 注释）')
+if residual != EXPECTED_RESIDUAL:
+    raise SystemExit(
+        f'补丁失败 [残留断言]: 残留 {residual} 处，预期 {EXPECTED_RESIDUAL} 处（声明行 + 2 处注释）')
+
+# ---------- 4. UserConfig: 字段保持官方值，新增内部常量，文案函数返回内部常量 ----------
+path = os.path.join(JAVA, 'messenger/UserConfig.java')
+s = read(path)
+assert_absent(s, '[multiaccount]', 'UserConfig')
+s = replace_once(
+    s,
+    '    public final static int MAX_ACCOUNT_DEFAULT_COUNT = 3;\n'
+    '    public final static int MAX_ACCOUNT_COUNT = 4;\n',
+    '    public final static int MAX_ACCOUNT_DEFAULT_COUNT = 3;\n'
+    '    public final static int MAX_ACCOUNT_COUNT = 4; // [multiaccount] 保持官方值，TAuxiliary 反射读此字段\n'
+    '    public final static int MAX_ACCOUNT_COUNT_INTERNAL = 10; // [multiaccount] 宿主内部槽位数，全仓引用已改走此常量\n',
+    'UserConfig constants')
+s = replace_once(
+    s,
+    '    public static int getMaxAccountCount() {\n'
+    '        return hasPremiumOnAccounts() ? 5 : 3;\n'
+    '    }\n',
+    '    public static int getMaxAccountCount() {\n'
+    '        return MAX_ACCOUNT_COUNT_INTERNAL; // [multiaccount] 文案数字与实际槽位数一致\n'
+    '    }\n',
+    'UserConfig getMaxAccountCount')
+write(path, s)
+print('patched UserConfig.java')
 print('ALL PATCHES OK')
