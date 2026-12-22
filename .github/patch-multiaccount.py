@@ -37,15 +37,21 @@ import sys
 ROOT = sys.argv[1] if len(sys.argv) > 1 else '.'
 JAVA = os.path.join(ROOT, 'TMessagesProj/src/main/java/org/telegram')
 
-# 全仓替换的计数断言（基线：上游 13.4.6/7421，4a0740dc）。
-# 上游原文共 167 处 \bMAX_ACCOUNT_COUNT\b / 85 个 Java 文件，扣除：
+# 全仓替换的计数断言（基线：上游 13.4.6/7421，4a0740dc；
+# 2026-12-23 run #6 CI 全仓扫描实测校准）。
+# 上游原文共 201 处 \bMAX_ACCOUNT_COUNT\b / 96 个 Java 文件，扣除：
 # 字段声明行 1 处、注释行 2 处（CacheControlActivity、
 # LanguageSelectActivity 各 1 处已注释掉的循环，不替换）、
-# 三个添加入口随 Premium 预留块删除的 3 处，应替换 161 处 / 83 文件。
+# 三个添加入口随 Premium 预留块删除的 3 处，应替换 195 处 / 94 文件。
+# 注意基线不能只靠 GitHub 代码搜索：搜索索引漏掉大文件（本地基线
+# 最大 334KB），MessagesController、LaunchActivity、Theme 等 11 个
+# 大文件里的 34 处真引用（单例数组、账号遍历）搜不到，初版计数
+# 161/83 因此在 CI 失败。校准方法：git tree 列全仓 Java 文件，
+# 对索引外大文件逐个取原文计数，34/11 与 CI 实测差值吻合。
 # 上游增删引用时计数变化，构建直接失败提醒人工核对，绝不静默漏改
 # （漏改一处就是该处按 4 走，可能截断高槽账号）。
-EXPECTED_REPLACEMENTS = 161
-EXPECTED_FILES = 83
+EXPECTED_REPLACEMENTS = 195
+EXPECTED_FILES = 94
 # 替换后残留的 \bMAX_ACCOUNT_COUNT\b 只应剩声明行 + 2 处注释 = 3。
 EXPECTED_RESIDUAL = 3
 
@@ -161,6 +167,7 @@ for dirpath, dirnames, filenames in os.walk(ROOT):
             write(path, ''.join(out_lines))
             total_replaced += replaced_here
             files_changed += 1
+            print(f'  {os.path.relpath(path, ROOT)}: {replaced_here}')
 print(f'全仓替换: {total_replaced} 处 / {files_changed} 文件')
 if total_replaced != EXPECTED_REPLACEMENTS or files_changed != EXPECTED_FILES:
     raise SystemExit(
