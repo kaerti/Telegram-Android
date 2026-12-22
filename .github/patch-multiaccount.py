@@ -42,6 +42,11 @@
 # 免费可用；资料页的 Premium 宣传文案行一并去掉，getMaxAccountCount()
 # 改为返回内部常量，避免文案数字与实际不一致。设置搜索里的添加入口
 # （ProfileActivity）本来就没有 Premium 检查，扩容后自动可用，无需改动。
+# 注意设置主页（SettingsActivity，截图里账号列表所在页）上游只有账号
+# 切换列表、没有添加行，添加行只在资料页（UserInfoActivity）/底栏长按/
+# 退出页；用户在设置页找不到入口（2026-12-23 真机反馈），故在设置页
+# 账号区补一行「添加账号」（id 1002，避开屏蔽补丁的 1001），条件与
+# 点击逻辑与其它入口一致：已激活数 < 内部常量 10 才显示，找空槽登录。
 import os
 import re
 import sys
@@ -197,6 +202,56 @@ print(f'残留 MAX_ACCOUNT_COUNT: {residual} 处（声明行 + 注释）')
 if residual != EXPECTED_RESIDUAL:
     raise SystemExit(
         f'补丁失败 [残留断言]: 残留 {residual} 处，预期 {EXPECTED_RESIDUAL} 处（声明行 + 2 处注释）')
+
+# ---------- 3.5 SettingsActivity: 设置页账号区补「添加账号」行 ----------
+# 放在全仓替换之后：新代码直接引用内部常量，不进替换计数；重复运行
+# 时全仓替换步会因已含内部常量先报错，不会二次注入。
+path = os.path.join(JAVA, 'ui/SettingsActivity.java')
+s = read(path)
+assert_absent(s, '[multiaccount]', 'SettingsActivity')
+s = replace_once(
+    s,
+    '        if (accountNumbers.size() > 0) {\n'
+    '            items.add(UItem.asHeader(getString(R.string.SettingsAccounts)));\n'
+    '            for (int i = 0; i < accountNumbers.size(); ++i) {\n'
+    '                items.add(AccountCell.Factory.of(i, accountNumbers.get(i)));\n'
+    '            }\n'
+    '            items.add(UItem.asShadow(null));\n'
+    '        }\n',
+    '        // [multiaccount] 设置页账号区补添加入口，上游此页只有切换列表\n'
+    '        if (accountNumbers.size() > 0 || UserConfig.getActivatedAccountsCount() < UserConfig.MAX_ACCOUNT_COUNT_INTERNAL) {\n'
+    '            items.add(UItem.asHeader(getString(R.string.SettingsAccounts)));\n'
+    '            for (int i = 0; i < accountNumbers.size(); ++i) {\n'
+    '                items.add(AccountCell.Factory.of(i, accountNumbers.get(i)));\n'
+    '            }\n'
+    '            if (UserConfig.getActivatedAccountsCount() < UserConfig.MAX_ACCOUNT_COUNT_INTERNAL) {\n'
+    '                items.add(SettingCell.Factory.of(1002, IconBackgroundColors.BLUE.top, IconBackgroundColors.BLUE.bottom, R.drawable.outline_add_account, getString(R.string.AddAccount)));\n'
+    '            }\n'
+    '            items.add(UItem.asShadow(null));\n'
+    '        }\n',
+    'SettingsActivity add-account row')
+s = replace_once(
+    s,
+    '        switch (item.id) {\n'
+    '            case 1:\n',
+    '        switch (item.id) {\n'
+    '            case 1002: { // [multiaccount] 添加账号：找空槽进登录页，与资料页入口一致\n'
+    '                Integer availableAccount = null;\n'
+    '                for (int a = UserConfig.MAX_ACCOUNT_COUNT_INTERNAL - 1; a >= 0; a--) {\n'
+    '                    if (!UserConfig.getInstance(a).isClientActivated()) {\n'
+    '                        availableAccount = a;\n'
+    '                        break;\n'
+    '                    }\n'
+    '                }\n'
+    '                if (availableAccount != null) {\n'
+    '                    presentFragment(new LoginActivity(availableAccount));\n'
+    '                }\n'
+    '                break;\n'
+    '            }\n'
+    '            case 1:\n',
+    'SettingsActivity add-account click')
+write(path, s)
+print('patched SettingsActivity.java (add-account row)')
 
 # ---------- 4. UserConfig: 字段保持官方值，新增内部常量，文案函数返回内部常量 ----------
 path = os.path.join(JAVA, 'messenger/UserConfig.java')
