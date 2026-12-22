@@ -9,10 +9,11 @@
 # 新增类文件若已存在同样报错，防二次打补丁。
 #
 # 功能范围（与 Turrit 的差异）:
-# - 做: 总开关、单套关键词表（子串包含、忽略大小写，范围可切群组/频道）、
+# - 做: 总开关、全局关键词表（子串包含、忽略大小写，范围可切群组/频道）、
+#   当前会话专属关键词（长按消息「选词屏蔽」拖选添加，按 dialog_id 存）、
 #   指定用户屏蔽名单、聊天内命中消息塌陷隐藏（1px 空行）、通知文本遮罩、
 #   规则只存本地 SharedPreferences 并按账号（clientUserId）隔离。
-# - 不做: AI 广告过滤、多套方案、规则同步服务器、指定会话范围。
+# - 不做: AI 广告过滤、多套方案、规则同步服务器。
 # 拦截点只有显示层两处 + 搜索结果一处，不改入库/未读/角标：
 # ChatActivity adapter 的 getItemViewType 同步评估（加载/新消息/编辑/删除
 # 都经 adapter 重绑，自动覆盖；聊天内过滤列表同 adapter 一并覆盖）、
@@ -67,9 +68,11 @@ import org.telegram.tgnet.TLRPC;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * [shield] 消息屏蔽（照 Turrit 原理自研简化版）：总开关 + 单套关键词表 +
@@ -96,9 +99,14 @@ public final class KaertiShield {
         boolean inChannels = true;
         final ArrayList<String> keywords = new ArrayList<>();
         final LinkedHashSet<Long> blockedUsers = new LinkedHashSet<>();
+        /** 当前会话专属关键词：dialog_id -> 词表（选词屏蔽「当前会话」范围）。 */
+        final LinkedHashMap<Long, ArrayList<String>> dialogKeywords = new LinkedHashMap<>();
     }
 
-    private static final Config[] CACHE = new Config[UserConfig.MAX_ACCOUNT_COUNT];
+    // 槽位上限写死 10：不引用 UserConfig.MAX_ACCOUNT_COUNT（该字段保持官方 4
+    // 给 TAuxiliary 反射读，见 patch-multiaccount.py），也不引用内部常量
+    // （10 账号补丁可单独关掉，那时内部常量不存在、会编译失败）。
+    private static final Config[] CACHE = new Config[10];
 
     private static SharedPreferences prefs() {
         return ApplicationLoader.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -141,6 +149,31 @@ public final class KaertiShield {
                 }
             }
         }
+        // 会话专属词表：每行 "dialogId\t关键词"（关键词入库前已去掉换行/制表符）
+        String dialogWords = preferences.getString("dialog_keywords" + suffix, "");
+        if (!TextUtils.isEmpty(dialogWords)) {
+            for (String line : dialogWords.split("\n")) {
+                int tab = line.indexOf('\t');
+                if (tab <= 0) {
+                    continue;
+                }
+                try {
+                    long dialogId = Long.parseLong(line.substring(0, tab).trim());
+                    String word = line.substring(tab + 1).trim();
+                    if (dialogId != 0 && !word.isEmpty()) {
+                        ArrayList<String> list = config.dialogKeywords.get(dialogId);
+                        if (list == null) {
+                            list = new ArrayList<>();
+                            config.dialogKeywords.put(dialogId, list);
+                        }
+                        if (!list.contains(word)) {
+                            list.add(word);
+                        }
+                    }
+                } catch (NumberFormatException ignore) {
+                }
+            }
+        }
         CACHE[account] = config;
         return config;
     }
@@ -154,12 +187,22 @@ public final class KaertiShield {
             }
             users.append(id);
         }
+        StringBuilder dialogWords = new StringBuilder();
+        for (Map.Entry<Long, ArrayList<String>> entry : config.dialogKeywords.entrySet()) {
+            for (String word : entry.getValue()) {
+                if (dialogWords.length() > 0) {
+                    dialogWords.append('\n');
+                }
+                dialogWords.append(entry.getKey()).append('\t').append(word);
+            }
+        }
         prefs().edit()
             .putBoolean("enabled" + suffix, config.enabled)
             .putBoolean("in_groups" + suffix, config.inGroups)
             .putBoolean("in_channels" + suffix, config.inChannels)
             .putString("keywords" + suffix, TextUtils.join("\n", config.keywords))
             .putString("blocked_users" + suffix, users.toString())
+            .putString("dialog_keywords" + suffix, dialogWords.toString())
             .apply();
     }
 
@@ -226,9 +269,100 @@ public final class KaertiShield {
         save(account, config);
     }
 
+    /** 选词屏蔽入库前清洗：去首尾空白，换行/制表符压成空格（存储格式分隔符）。 */
+    public static String sanitizeWord(String word) {
+        if (word == null) {
+            return "";
+        }
+        return word.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ').trim();
+    }
+
+    /** 选词屏蔽「全部群组+全部频道」：并入全局词表，并确保总开关与两范围开启。返回实际新增数。 */
+    public static synchronized int addGlobalKeywords(int account, Collection<String> words) {
+        Config config = config(account);
+        int added = 0;
+        if (words != null) {
+            for (String word : words) {
+                word = sanitizeWord(word);
+                if (!word.isEmpty() && !config.keywords.contains(word) && config.keywords.size() < MAX_KEYWORDS) {
+                    config.keywords.add(word);
+                    added++;
+                }
+            }
+        }
+        config.enabled = true;
+        config.inGroups = true;
+        config.inChannels = true;
+        save(account, config);
+        return added;
+    }
+
+    /** 选词屏蔽「当前会话」：写入该 dialog 专属词表，并确保总开关开启。返回实际新增数。 */
+    public static synchronized int addDialogKeywords(int account, long dialogId, Collection<String> words) {
+        Config config = config(account);
+        ArrayList<String> list = config.dialogKeywords.get(dialogId);
+        if (list == null) {
+            list = new ArrayList<>();
+            config.dialogKeywords.put(dialogId, list);
+        }
+        int added = 0;
+        if (words != null) {
+            for (String word : words) {
+                word = sanitizeWord(word);
+                if (!word.isEmpty() && !list.contains(word) && list.size() < MAX_KEYWORDS) {
+                    list.add(word);
+                    added++;
+                }
+            }
+        }
+        if (list.isEmpty()) {
+            config.dialogKeywords.remove(dialogId);
+        }
+        config.enabled = true;
+        save(account, config);
+        return added;
+    }
+
+    /** 全部会话专属规则（dialog_id -> 词表副本），设置页汇总展示用。 */
+    public static Map<Long, List<String>> getDialogKeywords(int account) {
+        LinkedHashMap<Long, List<String>> result = new LinkedHashMap<>();
+        for (Map.Entry<Long, ArrayList<String>> entry : config(account).dialogKeywords.entrySet()) {
+            result.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+        }
+        return result;
+    }
+
+    public static synchronized void removeDialogKeyword(int account, long dialogId, String word) {
+        Config config = config(account);
+        ArrayList<String> list = config.dialogKeywords.get(dialogId);
+        if (list != null) {
+            list.remove(word);
+            if (list.isEmpty()) {
+                config.dialogKeywords.remove(dialogId);
+            }
+            save(account, config);
+        }
+    }
+
+    public static synchronized void clearDialogKeywords(int account, long dialogId) {
+        Config config = config(account);
+        if (config.dialogKeywords.remove(dialogId) != null) {
+            save(account, config);
+        }
+    }
+
+    public static synchronized void clearAllDialogKeywords(int account) {
+        Config config = config(account);
+        if (!config.dialogKeywords.isEmpty()) {
+            config.dialogKeywords.clear();
+            save(account, config);
+        }
+    }
+
     /**
      * 同步评估一条消息是否命中屏蔽。调用点在 adapter getItemViewType 与
      * 通知拼文本处，均为轻量判断：总开关关时直接返回，关键词只做子串包含。
+     * dialog_id 从消息本身取（message.getDialogId()），聊天/通知/搜索三路径一致。
      */
     public static boolean isShielded(int account, MessageObject message) {
         if (message == null || message.messageOwner == null || message.isDateObject) {
@@ -242,6 +376,19 @@ public final class KaertiShield {
             return false;
         }
         long dialogId = message.getDialogId();
+        // 当前会话专属词：用户在该会话里主动选词添加，私聊也生效，不受群组/频道范围开关限制
+        ArrayList<String> dialogWords = config.dialogKeywords.get(dialogId);
+        if (dialogWords != null && !dialogWords.isEmpty()) {
+            String text = extractText(message);
+            if (!TextUtils.isEmpty(text)) {
+                String lower = text.toLowerCase(Locale.ROOT);
+                for (String word : dialogWords) {
+                    if (lower.contains(word.toLowerCase(Locale.ROOT))) {
+                        return true;
+                    }
+                }
+            }
+        }
         if (dialogId >= 0 || DialogObject.isEncryptedDialog(dialogId)) {
             return false;
         }
@@ -275,7 +422,8 @@ public final class KaertiShield {
         return false;
     }
 
-    private static String extractText(MessageObject message) {
+    /** 提取消息可屏蔽文本（正文+caption+语音转写+投票），选词面板展示全文也用它。 */
+    public static String extractText(MessageObject message) {
         StringBuilder builder = new StringBuilder();
         TLRPC.Message owner = message.messageOwner;
         if (!TextUtils.isEmpty(owner.message)) {
@@ -325,36 +473,53 @@ import static org.telegram.messenger.AndroidUtilities.dp;
 
 import android.content.Context;
 import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.ActionMode;
 import android.view.Gravity;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
-import android.widget.Button;
+import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.KaertiShield;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBar;
+import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Cells.HeaderCell;
+import org.telegram.ui.Cells.RadioButtonCell;
+import org.telegram.ui.Cells.ShadowSectionCell;
+import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Components.LayoutHelper;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
- * [shield] 消息屏蔽设置：总开关、关键词表与生效范围、指定用户名单。
- * 规则只存本地并按账号隔离（见 KaertiShield）。
+ * [shield] 消息屏蔽设置 + 选词屏蔽面板。
+ * 设置页：总开关、全局关键词（chip 可删）、生效范围、当前会话专属规则汇总、
+ * 指定用户名单。规则只存本地并按账号隔离（见 KaertiShield）。
+ * 选词面板照 Turrit 流程：长按消息「选词屏蔽」→ 拖选文字加 chip（最多 5）
+ * → 提交选范围（全部群组+全部频道 / 当前会话）→ 写入规则并刷新聊天列表。
  */
 public class KaertiShieldActivity extends BaseFragment {
 
+    private LinearLayout keywordChipsContainer;
+    private LinearLayout dialogRulesContainer;
     private LinearLayout blockedContainer;
 
     @Override
@@ -362,6 +527,9 @@ public class KaertiShieldActivity extends BaseFragment {
         return true;
     }
 
+    // ==================================================================
+    // 设置页
+    // ==================================================================
     @Override
     public View createView(Context context) {
         setHasOwnBackground(true);
@@ -376,119 +544,81 @@ public class KaertiShieldActivity extends BaseFragment {
             }
         });
 
-        final int textColor = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
-        final int grayColor = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText);
-
         ScrollView scrollView = new ScrollView(context);
-        scrollView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        scrollView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
         LinearLayout root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(12), dp(16), dp(24));
         scrollView.addView(root, new ScrollView.LayoutParams(
             ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
-        Switch enabledSwitch = new Switch(context);
-        enabledSwitch.setText("启用消息屏蔽");
-        enabledSwitch.setTextColor(textColor);
-        enabledSwitch.setTextSize(16);
-        enabledSwitch.setChecked(KaertiShield.isEnabled(currentAccount));
-        enabledSwitch.setOnCheckedChangeListener((buttonView, isChecked) ->
-            KaertiShield.setEnabled(currentAccount, isChecked));
-        root.addView(enabledSwitch, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
-        root.addView(infoText(context,
-            "命中规则的消息在聊天里隐藏、通知里遮罩、搜索里不出现；消息本身不删除，"
-                + "未读数不变，关掉开关即可恢复显示。只对群组和频道生效，自己发的消息不屏蔽。",
-            grayColor));
-
-        root.addView(headerText(context, "关键词屏蔽", textColor));
-        Switch groupsSwitch = new Switch(context);
-        groupsSwitch.setText("在群组中生效");
-        groupsSwitch.setTextColor(textColor);
-        groupsSwitch.setChecked(KaertiShield.isInGroups(currentAccount));
-        root.addView(groupsSwitch, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-        Switch channelsSwitch = new Switch(context);
-        channelsSwitch.setText("在频道中生效");
-        channelsSwitch.setTextColor(textColor);
-        channelsSwitch.setChecked(KaertiShield.isInChannels(currentAccount));
-        root.addView(channelsSwitch, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-        android.widget.CompoundButton.OnCheckedChangeListener scopeListener = (buttonView, isChecked) ->
-            KaertiShield.setScope(currentAccount, groupsSwitch.isChecked(), channelsSwitch.isChecked());
-        groupsSwitch.setOnCheckedChangeListener(scopeListener);
-        channelsSwitch.setOnCheckedChangeListener(scopeListener);
-
-        EditText keywordsEdit = new EditText(context);
-        keywordsEdit.setHint("每行一个关键词，包含即屏蔽（忽略大小写）");
-        keywordsEdit.setTextColor(textColor);
-        keywordsEdit.setHintTextColor(grayColor);
-        keywordsEdit.setMinLines(4);
-        keywordsEdit.setGravity(Gravity.TOP);
-        keywordsEdit.setText(TextUtils.join("\n", KaertiShield.getKeywords(currentAccount)));
-        root.addView(keywordsEdit, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
-
-        Button saveKeywordsButton = new Button(context);
-        saveKeywordsButton.setText("保存关键词");
-        saveKeywordsButton.setOnClickListener(v -> {
-            ArrayList<String> words = new ArrayList<>();
-            for (String line : keywordsEdit.getText().toString().split("\n")) {
-                if (!line.trim().isEmpty()) {
-                    words.add(line.trim());
-                }
-            }
-            KaertiShield.setKeywords(currentAccount, words);
-            keywordsEdit.setText(TextUtils.join("\n", KaertiShield.getKeywords(currentAccount)));
-            Toast.makeText(context, "已保存 " + KaertiShield.getKeywords(currentAccount).size() + " 个关键词", Toast.LENGTH_SHORT).show();
+        // ---- 总开关 ----
+        LinearLayout section = section(context, root);
+        TextCheckCell enabledCell = checkCell(context, "启用消息屏蔽", KaertiShield.isEnabled(currentAccount), false);
+        enabledCell.setOnClickListener(v -> {
+            boolean checked = !enabledCell.isChecked();
+            enabledCell.setChecked(checked);
+            KaertiShield.setEnabled(currentAccount, checked);
         });
-        root.addView(saveKeywordsButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
+        section.addView(enabledCell);
+        section.addView(infoText(context,
+            "命中规则的消息在聊天里隐藏、通知里遮罩、搜索里不出现；消息本身不删除，"
+                + "未读数不变，关掉开关即可恢复显示。自己发的消息不屏蔽。长按消息选「选词屏蔽」可快速添加。"));
+        root.addView(new ShadowSectionCell(context));
 
-        root.addView(headerText(context, "指定用户屏蔽", textColor));
-        root.addView(infoText(context, "名单内用户在群组和频道里的发言将被隐藏。", grayColor));
+        // ---- 全局关键词 ----
+        section = section(context, root);
+        section.addView(header(context, "全局关键词"));
+        TextCheckCell groupsCell = checkCell(context, "在群组中生效", KaertiShield.isInGroups(currentAccount), true);
+        TextCheckCell channelsCell = checkCell(context, "在频道中生效", KaertiShield.isInChannels(currentAccount), false);
+        groupsCell.setOnClickListener(v -> {
+            groupsCell.setChecked(!groupsCell.isChecked());
+            KaertiShield.setScope(currentAccount, groupsCell.isChecked(), channelsCell.isChecked());
+        });
+        channelsCell.setOnClickListener(v -> {
+            channelsCell.setChecked(!channelsCell.isChecked());
+            KaertiShield.setScope(currentAccount, groupsCell.isChecked(), channelsCell.isChecked());
+        });
+        section.addView(groupsCell);
+        section.addView(channelsCell);
+        keywordChipsContainer = new LinearLayout(context);
+        keywordChipsContainer.setOrientation(LinearLayout.VERTICAL);
+        keywordChipsContainer.setPadding(dp(21), dp(10), dp(21), dp(4));
+        section.addView(keywordChipsContainer);
+        refreshKeywordChips(context);
+        section.addView(addWordRow(context, "输入关键词，包含即屏蔽（忽略大小写）", word -> {
+            ArrayList<String> words = new ArrayList<>(KaertiShield.getKeywords(currentAccount));
+            if (!words.contains(word)) {
+                words.add(word);
+                KaertiShield.setKeywords(currentAccount, words);
+                refreshKeywordChips(context);
+            }
+        }));
+        root.addView(new ShadowSectionCell(context));
+
+        // ---- 当前会话专属规则 ----
+        section = section(context, root);
+        section.addView(header(context, "会话专属关键词"));
+        section.addView(infoText(context, "在某个会话里选词屏蔽并选「当前会话」后，规则会出现在这里，只对该会话生效。"));
+        dialogRulesContainer = new LinearLayout(context);
+        dialogRulesContainer.setOrientation(LinearLayout.VERTICAL);
+        section.addView(dialogRulesContainer);
+        refreshDialogRules(context);
+        root.addView(new ShadowSectionCell(context));
+
+        // ---- 指定用户 ----
+        section = section(context, root);
+        section.addView(header(context, "指定用户屏蔽"));
+        section.addView(infoText(context, "名单内用户在群组和频道里的发言将被隐藏。"));
         blockedContainer = new LinearLayout(context);
         blockedContainer.setOrientation(LinearLayout.VERTICAL);
-        root.addView(blockedContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-        refreshBlockedList(context, textColor, grayColor);
-
-        Button pickButton = new Button(context);
-        pickButton.setText("从联系人选择");
-        pickButton.setOnClickListener(v -> {
-            final List<Long> oldIds = KaertiShield.getBlockedUsers(currentAccount);
-            UsersSelectActivity fragment = new UsersSelectActivity(true, new ArrayList<>(oldIds), 0).asPrivateChats();
-            fragment.allowBots = true;
-            fragment.doNotNewChats = true;
-            fragment.setDelegate((ids, flags) -> {
-                ArrayList<Long> result = new ArrayList<>();
-                for (Long id : ids) {
-                    if (id != null && id > 0 && !result.contains(id)) {
-                        result.add(id);
-                    }
-                }
-                // 选择器里查不到资料的用户（手动加的 id）不会出现在结果里，保留它们，
-                // 避免打开选择器确认一次就把手动名单冲掉；这类 id 在下方列表里删。
-                for (Long id : oldIds) {
-                    if (!result.contains(id) && MessagesController.getInstance(currentAccount).getUser(id) == null) {
-                        result.add(id);
-                    }
-                }
-                KaertiShield.setBlockedUsers(currentAccount, result);
-                refreshBlockedList(context, textColor, grayColor);
-            });
-            presentFragment(fragment);
-        });
-        root.addView(pickButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
-
-        LinearLayout manualRow = new LinearLayout(context);
-        manualRow.setOrientation(LinearLayout.HORIZONTAL);
-        EditText idEdit = new EditText(context);
-        idEdit.setHint("手动输入用户 id");
-        idEdit.setTextColor(textColor);
-        idEdit.setHintTextColor(grayColor);
-        idEdit.setSingleLine(true);
-        manualRow.addView(idEdit, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
-        Button addButton = new Button(context);
-        addButton.setText("添加");
-        addButton.setOnClickListener(v -> {
+        section.addView(blockedContainer);
+        refreshBlockedList(context);
+        TextView pickRow = actionRow(context, "从联系人选择");
+        pickRow.setOnClickListener(v -> pickBlockedUsers(context));
+        section.addView(pickRow);
+        section.addView(addWordRow(context, "手动输入用户 id", text -> {
             try {
-                long id = Long.parseLong(idEdit.getText().toString().trim());
+                long id = Long.parseLong(text);
                 if (id == 0) {
                     throw new NumberFormatException();
                 }
@@ -496,15 +626,13 @@ public class KaertiShieldActivity extends BaseFragment {
                 if (!ids.contains(id)) {
                     ids.add(id);
                     KaertiShield.setBlockedUsers(currentAccount, ids);
-                    refreshBlockedList(context, textColor, grayColor);
+                    refreshBlockedList(context);
                 }
-                idEdit.setText("");
             } catch (NumberFormatException e) {
                 Toast.makeText(context, "id 格式不对", Toast.LENGTH_SHORT).show();
             }
-        });
-        manualRow.addView(addButton, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
-        root.addView(manualRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
+        }));
+        root.addView(new ShadowSectionCell(context));
 
         fragmentView = new FrameLayout(context);
         ((FrameLayout) fragmentView).addView(scrollView,
@@ -512,55 +640,520 @@ public class KaertiShieldActivity extends BaseFragment {
         return fragmentView;
     }
 
-    private TextView headerText(Context context, String text, int color) {
+    private LinearLayout section(Context context, LinearLayout root) {
+        LinearLayout section = new LinearLayout(context);
+        section.setOrientation(LinearLayout.VERTICAL);
+        section.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        root.addView(section, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        return section;
+    }
+
+    private HeaderCell header(Context context, String text) {
+        HeaderCell cell = new HeaderCell(context);
+        cell.setText(text);
+        return cell;
+    }
+
+    private TextCheckCell checkCell(Context context, String text, boolean checked, boolean divider) {
+        TextCheckCell cell = new TextCheckCell(context);
+        cell.setTextAndCheck(text, checked, divider);
+        return cell;
+    }
+
+    private TextView infoText(Context context, String text) {
         TextView view = new TextView(context);
         view.setText(text);
-        view.setTextColor(color);
-        view.setTextSize(16);
-        view.setPadding(0, dp(20), 0, dp(8));
+        view.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
+        view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+        view.setPadding(dp(21), dp(6), dp(21), dp(12));
         return view;
     }
 
-    private TextView infoText(Context context, String text, int color) {
+    private TextView actionRow(Context context, String text) {
         TextView view = new TextView(context);
         view.setText(text);
-        view.setTextColor(color);
-        view.setTextSize(13);
-        view.setPadding(0, dp(6), 0, dp(6));
+        view.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText));
+        view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        view.setPadding(dp(21), 0, dp(21), 0);
+        view.setLayoutParams(LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 50));
         return view;
     }
 
-    private void refreshBlockedList(Context context, int textColor, int grayColor) {
+    private interface WordConsumer {
+        void accept(String word);
+    }
+
+    private LinearLayout addWordRow(Context context, String hint, WordConsumer consumer) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(21), dp(4), dp(12), dp(10));
+        EditText edit = new EditText(context);
+        edit.setHint(hint);
+        edit.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+        edit.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        edit.setSingleLine(true);
+        edit.setBackground(null);
+        row.addView(edit, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        TextView add = new TextView(context);
+        add.setText("添加");
+        add.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText));
+        add.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        add.setTypeface(AndroidUtilities.bold());
+        add.setPadding(dp(12), dp(8), dp(9), dp(8));
+        add.setOnClickListener(v -> {
+            String word = KaertiShield.sanitizeWord(edit.getText().toString());
+            if (!word.isEmpty()) {
+                consumer.accept(word);
+                edit.setText("");
+            }
+        });
+        row.addView(add, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+        return row;
+    }
+
+    private void refreshKeywordChips(Context context) {
+        if (keywordChipsContainer == null) {
+            return;
+        }
+        keywordChipsContainer.removeAllViews();
+        List<String> words = KaertiShield.getKeywords(currentAccount);
+        if (words.isEmpty()) {
+            TextView empty = new TextView(context);
+            empty.setText("暂无全局关键词，长按消息选「选词屏蔽」或在下方手动添加");
+            empty.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            keywordChipsContainer.addView(empty);
+            return;
+        }
+        ChipFlowLayout flow = new ChipFlowLayout(context);
+        for (String word : words) {
+            flow.addView(chip(context, word, () -> {
+                ArrayList<String> newWords = new ArrayList<>(KaertiShield.getKeywords(currentAccount));
+                newWords.remove(word);
+                KaertiShield.setKeywords(currentAccount, newWords);
+                refreshKeywordChips(context);
+            }));
+        }
+        keywordChipsContainer.addView(flow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+    }
+
+    private void refreshDialogRules(Context context) {
+        if (dialogRulesContainer == null) {
+            return;
+        }
+        dialogRulesContainer.removeAllViews();
+        Map<Long, List<String>> rules = KaertiShield.getDialogKeywords(currentAccount);
+        if (rules.isEmpty()) {
+            dialogRulesContainer.addView(infoText(context, "暂无会话专属规则"));
+            return;
+        }
+        for (Map.Entry<Long, List<String>> entry : rules.entrySet()) {
+            final long dialogId = entry.getKey();
+            LinearLayout titleRow = new LinearLayout(context);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            titleRow.setPadding(dp(21), dp(8), dp(12), 0);
+            TextView title = new TextView(context);
+            title.setText(dialogTitle(dialogId));
+            title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            title.setTypeface(AndroidUtilities.bold());
+            title.setSingleLine(true);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            titleRow.addView(title, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+            TextView clear = new TextView(context);
+            clear.setText("清空");
+            clear.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+            clear.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+            clear.setPadding(dp(12), dp(6), dp(9), dp(6));
+            clear.setOnClickListener(v -> {
+                KaertiShield.clearDialogKeywords(currentAccount, dialogId);
+                refreshDialogRules(context);
+            });
+            titleRow.addView(clear, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            dialogRulesContainer.addView(titleRow);
+            ChipFlowLayout flow = new ChipFlowLayout(context);
+            flow.setPadding(dp(21), dp(6), dp(21), dp(8));
+            for (String word : entry.getValue()) {
+                flow.addView(chip(context, word, () -> {
+                    KaertiShield.removeDialogKeyword(currentAccount, dialogId, word);
+                    refreshDialogRules(context);
+                }));
+            }
+            dialogRulesContainer.addView(flow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        }
+        TextView clearAll = actionRow(context, "清空全部会话专属规则");
+        clearAll.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+        clearAll.setOnClickListener(v -> {
+            KaertiShield.clearAllDialogKeywords(currentAccount);
+            refreshDialogRules(context);
+        });
+        dialogRulesContainer.addView(clearAll);
+    }
+
+    private String dialogTitle(long dialogId) {
+        MessagesController controller = MessagesController.getInstance(currentAccount);
+        if (DialogObject.isUserDialog(dialogId)) {
+            TLRPC.User user = controller.getUser(dialogId);
+            return user != null ? UserObject.getUserName(user) : "用户 " + dialogId;
+        }
+        TLRPC.Chat chat = controller.getChat(-dialogId);
+        return chat != null ? chat.title : "会话 " + dialogId;
+    }
+
+    private void pickBlockedUsers(Context context) {
+        final List<Long> oldIds = KaertiShield.getBlockedUsers(currentAccount);
+        UsersSelectActivity fragment = new UsersSelectActivity(true, new ArrayList<>(oldIds), 0).asPrivateChats();
+        fragment.allowBots = true;
+        fragment.doNotNewChats = true;
+        fragment.setDelegate((ids, flags) -> {
+            ArrayList<Long> result = new ArrayList<>();
+            for (Long id : ids) {
+                if (id != null && id > 0 && !result.contains(id)) {
+                    result.add(id);
+                }
+            }
+            // 选择器里查不到资料的用户（手动加的 id）保留，避免确认一次冲掉手动名单
+            for (Long id : oldIds) {
+                if (!result.contains(id) && MessagesController.getInstance(currentAccount).getUser(id) == null) {
+                    result.add(id);
+                }
+            }
+            KaertiShield.setBlockedUsers(currentAccount, result);
+            refreshBlockedList(context);
+        });
+        presentFragment(fragment);
+    }
+
+    private void refreshBlockedList(Context context) {
         if (blockedContainer == null) {
             return;
         }
         blockedContainer.removeAllViews();
         List<Long> ids = KaertiShield.getBlockedUsers(currentAccount);
         if (ids.isEmpty()) {
-            blockedContainer.addView(infoText(context, "名单为空", grayColor));
+            blockedContainer.addView(infoText(context, "名单为空"));
             return;
         }
         for (Long id : ids) {
+            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(id);
+            String name = user != null ? UserObject.getUserName(user) : "id " + id;
             LinearLayout row = new LinearLayout(context);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(id);
+            row.setPadding(dp(21), dp(6), dp(12), dp(6));
+            TextView avatar = new TextView(context);
+            avatar.setText(name.isEmpty() ? "?" : name.substring(0, 1));
+            avatar.setTextColor(Theme.getColor(Theme.key_featuredStickers_buttonText));
+            avatar.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+            avatar.setTypeface(AndroidUtilities.bold());
+            avatar.setGravity(Gravity.CENTER);
+            avatar.setBackground(Theme.createRoundRectDrawable(dp(21),
+                Theme.getColor(Theme.key_featuredStickers_addButton)));
+            row.addView(avatar, LayoutHelper.createLinear(42, 42));
+            LinearLayout texts = new LinearLayout(context);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(dp(14), 0, 0, 0);
             TextView nameView = new TextView(context);
-            nameView.setText(user != null ? UserObject.getUserName(user) + " (" + id + ")" : "id " + id);
-            nameView.setTextColor(textColor);
-            nameView.setTextSize(15);
-            row.addView(nameView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
-            Button removeButton = new Button(context);
-            removeButton.setText("解除");
+            nameView.setText(name);
+            nameView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            nameView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+            nameView.setSingleLine(true);
+            nameView.setEllipsize(TextUtils.TruncateAt.END);
+            texts.addView(nameView);
+            TextView idView = new TextView(context);
+            idView.setText("id " + id);
+            idView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
+            idView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            texts.addView(idView);
+            row.addView(texts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+            TextView remove = new TextView(context);
+            remove.setText("解除");
+            remove.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+            remove.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            remove.setPadding(dp(12), dp(8), dp(9), dp(8));
             final long removeId = id;
-            removeButton.setOnClickListener(v -> {
+            remove.setOnClickListener(v -> {
                 ArrayList<Long> newIds = new ArrayList<>(KaertiShield.getBlockedUsers(currentAccount));
                 newIds.remove(Long.valueOf(removeId));
                 KaertiShield.setBlockedUsers(currentAccount, newIds);
-                refreshBlockedList(context, textColor, grayColor);
+                refreshBlockedList(context);
             });
-            row.addView(removeButton, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+            row.addView(remove, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
             blockedContainer.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        }
+    }
+
+    // ==================================================================
+    // 选词屏蔽面板（长按消息菜单入口，照 Turrit 流程）
+    // ==================================================================
+    private static final int MAX_PICK_WORDS = 5;
+
+    public static void showShieldWordPicker(BaseFragment fragment, int account, long dialogId,
+                                            String text, Runnable onApplied) {
+        Context context = fragment.getParentActivity();
+        if (context == null || TextUtils.isEmpty(text)) {
+            return;
+        }
+        Theme.ResourcesProvider resourcesProvider = fragment.getResourceProvider();
+        final ArrayList<String> picked = new ArrayList<>();
+
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(dp(16), dp(4), dp(16), dp(12));
+
+        TextView subtitle = new TextView(context);
+        subtitle.setText("按住开始选词");
+        subtitle.setTextColor(Theme.getColor(Theme.key_dialogTextGray2, resourcesProvider));
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        layout.addView(subtitle);
+
+        ScrollView textScroll = new ScrollView(context);
+        TextView textView = new TextView(context);
+        textView.setText(text);
+        textView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, resourcesProvider));
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        textView.setLineSpacing(dp(4), 1f);
+        textView.setPadding(dp(12), dp(12), dp(12), dp(12));
+        textView.setTextIsSelectable(true);
+        textView.setHighlightColor(Theme.getColor(Theme.key_chat_inTextSelectionHighlight, resourcesProvider));
+        textScroll.addView(textView, new ScrollView.LayoutParams(
+            ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        textScroll.setBackground(Theme.createRoundRectDrawable(dp(12),
+            Theme.multAlpha(Theme.getColor(Theme.key_dialogTextBlack, resourcesProvider), 0.06f)));
+        layout.addView(textScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 180, 0, 12, 0, 0));
+
+        TextView countView = new TextView(context);
+        countView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2, resourcesProvider));
+        countView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        layout.addView(countView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 14, 0, 0));
+
+        ChipFlowLayout chipsFlow = new ChipFlowLayout(context);
+        layout.addView(chipsFlow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
+
+        LinearLayout buttons = new LinearLayout(context);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        TextView addButton = pickerButton(context, resourcesProvider, "添加选中词", false);
+        TextView submitButton = pickerButton(context, resourcesProvider, "提交", true);
+        buttons.addView(addButton, LayoutHelper.createLinear(0, 48, 1f, 0, 0, 6, 0));
+        buttons.addView(submitButton, LayoutHelper.createLinear(0, 48, 1f, 6, 0, 0, 0));
+        layout.addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 14, 0, 0));
+
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> {
+            countView.setText("已选关键词 (" + picked.size() + "/" + MAX_PICK_WORDS + ")");
+            chipsFlow.removeAllViews();
+            for (String word : picked) {
+                chipsFlow.addView(chip(context, word, () -> {
+                    picked.remove(word);
+                    refresh[0].run();
+                }));
+            }
+            submitButton.setAlpha(picked.isEmpty() ? 0.5f : 1f);
+        };
+        refresh[0].run();
+
+        final Runnable addSelection = () -> {
+            int start = Math.max(0, textView.getSelectionStart());
+            int end = Math.max(0, textView.getSelectionEnd());
+            if (start > end) {
+                int tmp = start;
+                start = end;
+                end = tmp;
+            }
+            String word = start < end
+                ? KaertiShield.sanitizeWord(textView.getText().subSequence(start, end).toString()) : "";
+            if (word.isEmpty()) {
+                Toast.makeText(context, "先按住拖选要屏蔽的文字", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (picked.contains(word)) {
+                Toast.makeText(context, "已添加过这个词", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (picked.size() >= MAX_PICK_WORDS) {
+                Toast.makeText(context, "最多选 " + MAX_PICK_WORDS + " 个关键词", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            picked.add(word);
+            refresh[0].run();
+        };
+        addButton.setOnClickListener(v -> addSelection.run());
+        textView.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
+            @Override
+            public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                menu.add(0, 1001, 0, "加入屏蔽词");
+                return true;
+            }
+
+            @Override
+            public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+                return false;
+            }
+
+            @Override
+            public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+                if (item.getItemId() == 1001) {
+                    addSelection.run();
+                    mode.finish();
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public void onDestroyActionMode(ActionMode mode) {
+            }
+        });
+
+        BottomSheet sheet = new BottomSheet.Builder(context, false, resourcesProvider)
+            .setTitle("选词屏蔽", true)
+            .setCustomView(layout)
+            .create();
+        submitButton.setOnClickListener(v -> {
+            if (picked.isEmpty()) {
+                Toast.makeText(context, "先选至少一个关键词", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            sheet.dismiss();
+            showShieldScopeDialog(fragment, account, dialogId, new ArrayList<>(picked), onApplied);
+        });
+        fragment.showDialog(sheet);
+    }
+
+    private static TextView pickerButton(Context context, Theme.ResourcesProvider resourcesProvider,
+                                         String text, boolean primary) {
+        TextView button = new TextView(context);
+        button.setText(text);
+        button.setGravity(Gravity.CENTER);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        button.setTypeface(AndroidUtilities.bold());
+        if (primary) {
+            button.setTextColor(Theme.getColor(Theme.key_featuredStickers_buttonText, resourcesProvider));
+            button.setBackground(Theme.createRoundRectDrawable(dp(24),
+                Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider)));
+        } else {
+            button.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText, resourcesProvider));
+            button.setBackground(Theme.createRoundRectDrawable(dp(24),
+                Theme.multAlpha(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText, resourcesProvider), 0.12f)));
+        }
+        return button;
+    }
+
+    private static void showShieldScopeDialog(BaseFragment fragment, int account, long dialogId,
+                                              ArrayList<String> words, Runnable onApplied) {
+        Context context = fragment.getParentActivity();
+        if (context == null) {
+            return;
+        }
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        TextView wordsView = new TextView(context);
+        wordsView.setText(TextUtils.join("、", words));
+        wordsView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, fragment.getResourceProvider()));
+        wordsView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        wordsView.setPadding(dp(24), dp(4), dp(24), dp(8));
+        layout.addView(wordsView);
+        final int[] selected = {0};
+        RadioButtonCell[] cells = new RadioButtonCell[2];
+        cells[0] = new RadioButtonCell(context, true);
+        cells[0].setTextAndValue("全部群组+全部频道", "所有群组和频道里包含选中内容的消息都被屏蔽", true, true);
+        cells[1] = new RadioButtonCell(context, true);
+        cells[1].setTextAndValue("当前会话", "只在当前会话里屏蔽包含选中内容的消息", false, false);
+        for (int i = 0; i < cells.length; i++) {
+            final int index = i;
+            cells[i].setOnClickListener(v -> {
+                selected[0] = index;
+                for (int j = 0; j < cells.length; j++) {
+                    cells[j].setChecked(j == index, true);
+                }
+            });
+            layout.addView(cells[i], LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        }
+        fragment.showDialog(new AlertDialog.Builder(context, fragment.getResourceProvider())
+            .setTitle("屏蔽关键词")
+            .setView(layout)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("屏蔽", (dialog, which) -> {
+                if (selected[0] == 0) {
+                    KaertiShield.addGlobalKeywords(account, words);
+                    Toast.makeText(context, "包含选中内容的消息将在全部群组+全部频道被屏蔽", Toast.LENGTH_LONG).show();
+                } else {
+                    KaertiShield.addDialogKeywords(account, dialogId, words);
+                    Toast.makeText(context, "包含选中内容的消息将在当前会话被屏蔽", Toast.LENGTH_LONG).show();
+                }
+                if (onApplied != null) {
+                    onApplied.run();
+                }
+            })
+            .create());
+    }
+
+    // ==================================================================
+    // chip 与流式布局（照官方 chip 参数手写：高 28、圆角 14、13sp bold）
+    // ==================================================================
+    private static TextView chip(Context context, String word, Runnable onRemove) {
+        TextView chip = new TextView(context);
+        chip.setText(word + "  ×");
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+        chip.setTypeface(AndroidUtilities.bold());
+        chip.setIncludeFontPadding(false);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(true);
+        chip.setEllipsize(TextUtils.TruncateAt.END);
+        chip.setPadding(dp(11), 0, dp(11), 0);
+        chip.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText));
+        chip.setBackground(Theme.createRoundRectDrawable(dp(14),
+            Theme.multAlpha(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText), 0.10f)));
+        chip.setOnClickListener(v -> onRemove.run());
+        return chip;
+    }
+
+    private static class ChipFlowLayout extends ViewGroup {
+        ChipFlowLayout(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int available = MeasureSpec.getSize(widthMeasureSpec) - getPaddingLeft() - getPaddingRight();
+            int x = 0;
+            int y = 0;
+            int lineHeight = dp(28);
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                child.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(dp(28), MeasureSpec.EXACTLY));
+                int w = child.getMeasuredWidth();
+                if (x > 0 && x + w > available) {
+                    x = 0;
+                    y += dp(34);
+                }
+                x += w + dp(5);
+            }
+            int height = getChildCount() == 0 ? 0 : y + lineHeight;
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec),
+                height + getPaddingTop() + getPaddingBottom());
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int available = r - l - getPaddingLeft() - getPaddingRight();
+            int x = getPaddingLeft();
+            int y = getPaddingTop();
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                int w = child.getMeasuredWidth();
+                if (x > getPaddingLeft() && x - getPaddingLeft() + w > available) {
+                    x = getPaddingLeft();
+                    y += dp(34);
+                }
+                child.layout(x, y, x + w, y + dp(28));
+                x += w + dp(5);
+            }
         }
     }
 }
@@ -608,6 +1201,48 @@ s = replace_once(
     '            }\n'
     '            if (position == botInfoRow || position == botInfoEmptyRow) {\n',
     'ChatActivity onBindViewHolder')
+# 长按菜单「选词屏蔽」：常量（1001 避开上游编号段）
+s = replace_once(
+    s,
+    '    public final static int OPTION_GIFT_ONCHAIN_OFFER_DECLINE = 119;\n',
+    '    public final static int OPTION_GIFT_ONCHAIN_OFFER_DECLINE = 119;\n'
+    '    public final static int OPTION_SHIELD_WORD_PICK = 1001; // [shield] 选词屏蔽\n',
+    'ChatActivity OPTION_SHIELD_WORD_PICK')
+# 菜单插入：fillMessageMenu 尾部按 OPTION_REPLY 下标插入，紧贴回复下方，一处覆盖全部分支。
+# 条件：有正文/caption 可选、非自己、非广告/日期/action、非密聊、默认模式；
+# 私聊也显示（可选「当前会话」范围），纯图片/贴纸无文本自动不显示。
+s = replace_once(
+    s,
+    '        if (showWelcomeMessageRevertOption(primaryMessage)) {\n'
+    '            items.add(getString(R.string.WelcomeMessageRevert));\n',
+    '        final int kaertiShieldIndex = options.indexOf(OPTION_REPLY); // [shield] 选词屏蔽，紧贴回复下方\n'
+    '        if (kaertiShieldIndex >= 0 && message != null && message.messageOwner != null\n'
+    '                && message.messageOwner.action == null && !message.isDateObject\n'
+    '                && !message.isOut() && !message.isSponsored()\n'
+    '                && currentEncryptedChat == null && chatMode == MODE_DEFAULT\n'
+    '                && (!TextUtils.isEmpty(message.messageOwner.message)\n'
+    '                    || getMessageCaption(selectedObject, selectedObjectGroup) != null)) {\n'
+    '            items.add(kaertiShieldIndex + 1, "选词屏蔽");\n'
+    '            options.add(kaertiShieldIndex + 1, OPTION_SHIELD_WORD_PICK);\n'
+    '            icons.add(kaertiShieldIndex + 1, R.drawable.msg_block2);\n'
+    '        }\n'
+    '        if (showWelcomeMessageRevertOption(primaryMessage)) {\n'
+    '            items.add(getString(R.string.WelcomeMessageRevert));\n',
+    'ChatActivity fillMessageMenu shield item')
+# 点击分支：switch 尾部会清空 selectedObject，先捕获文本/dialog_id 再弹面板
+s = replace_once(
+    s,
+    '            case OPTION_ADD_TO_STICKERS_OR_MASKS: {\n',
+    '            case OPTION_SHIELD_WORD_PICK: { // [shield] 选词屏蔽\n'
+    '                final String kaertiShieldText = KaertiShield.extractText(selectedObject);\n'
+    '                final long kaertiShieldDialogId = dialog_id;\n'
+    '                preserveDim = true;\n'
+    '                KaertiShieldActivity.showShieldWordPicker(this, currentAccount, kaertiShieldDialogId,\n'
+    '                    kaertiShieldText, () -> chatAdapter.notifyDataSetChanged(false));\n'
+    '                break;\n'
+    '            }\n'
+    '            case OPTION_ADD_TO_STICKERS_OR_MASKS: {\n',
+    'ChatActivity processSelectedOption shield')
 write(path, s)
 print('patched ChatActivity.java')
 
