@@ -1,0 +1,196 @@
+# Telegram Android 自有构建：官方源码 + 无混淆 + 自有签名，只出主版 arm64。
+# 手动触发（Actions 页 Run workflow）。同步上游用仓库页的 Sync fork 按钮，
+# 同步完再跑构建。签名钥匙从 GitHub Secrets 注入，不进仓库：
+#   KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
+# Secrets 未配置时构建会直接报错停下，不会用仓库里的示例钥匙凑数。
+
+name: Build Telegram APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '发布 GitHub Release（关掉则只出 Artifact）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_SLOPPINESS: file_stat_matches,include_file_mtime,include_file_ctime,time_macros
+
+    steps:
+      - name: Checkout（含全部子模块）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: 设置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 设置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: always
+          gradle-home-cache-excludes: |
+            caches/build-cache-1
+
+      - name: 安装并恢复 ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+          mkdir -p "$CCACHE_DIR"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-ndk27.2-
+
+      # 签名：用 Secrets 里的自有钥匙覆盖仓库示例 keystore，
+      # 并把 gradle.properties 里的签名口令换成 Secrets 的值（只在构建机上改）。
+      - name: 注入自有签名
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::缺少 Secret $v，先在 Settings → Secrets and variables → Actions 里配置"
+              exit 1
+            fi
+          done
+          echo "$KEYSTORE_BASE64" | base64 -d > TMessagesProj/config/release.keystore
+          python3 - <<'PY'
+          import os, re
+          vals = {
+              'RELEASE_STORE_PASSWORD': os.environ['KEYSTORE_PASSWORD'],
+              'RELEASE_KEY_ALIAS': os.environ['KEY_ALIAS'],
+              'RELEASE_KEY_PASSWORD': os.environ['KEY_PASSWORD'],
+          }
+          src = open('gradle.properties').read()
+          for k, v in vals.items():
+              src, n = re.subn(rf'^{k}=.*$', f'{k}={v}', src, flags=re.M)
+              assert n == 1, k
+          open('gradle.properties', 'w').write(src)
+          print('签名配置已注入')
+          PY
+
+      # 构建期注入（临时 init 脚本，不改仓库源码）：
+      # 关混淆/资源缩减（方便 TAuxiliary 适配）、ccache、ABI 收窄 arm64。
+      - name: 生成无混淆注入脚本
+        env:
+          INIT_SCRIPT: ${{ runner.temp }}/no-minify.init.gradle
+        run: |
+          cat > "$INIT_SCRIPT" <<'GROOVY'
+          gradle.beforeProject { proj ->
+              proj.afterEvaluate {
+                  if (proj.plugins.hasPlugin('com.android.application')) {
+                      // 自有钥匙是 PKCS12 格式，明确指定类型，避免按扩展名误判为 JKS
+                      proj.android.signingConfigs.all { sc -> sc.storeType = 'PKCS12' }
+                      proj.android.buildTypes.all { bt ->
+                          bt.minifyEnabled = false
+                          bt.shrinkResources = false
+                          println("[no-minify] ${proj.path} : ${bt.name}")
+                      }
+                  }
+                  if (proj.plugins.hasPlugin('com.android.application') || proj.plugins.hasPlugin('com.android.library')) {
+                      proj.android.defaultConfig.externalNativeBuild.cmake.arguments(
+                          '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
+                          '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+                      )
+                      proj.android.defaultConfig.ndk.abiFilters.clear()
+                      proj.android.defaultConfig.ndk.abiFilters.add('arm64-v8a')
+                      proj.android.productFlavors.all { f ->
+                          f.ndk.abiFilters.clear()
+                          f.ndk.abiFilters.add('arm64-v8a')
+                      }
+                  }
+              }
+          }
+          GROOVY
+
+      - name: 构建主版 APK
+        env:
+          INIT_SCRIPT: ${{ runner.temp }}/no-minify.init.gradle
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          sed -i '/^[[:blank:]]*android\.defaults\.buildfeatures\.buildconfig[[:blank:]]*=/d' gradle.properties
+          ./gradlew --stacktrace \
+            -I "$INIT_SCRIPT" \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            :TMessagesProj_App:assembleAfatRelease \
+            2>&1 | tee gradle-build.log
+          grep -q "\[no-minify\] :TMessagesProj_App " gradle-build.log \
+            || { echo "::error::无混淆注入未覆盖主模块"; exit 1; }
+
+      - name: 保存 ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-ndk27.2-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj/**/CMakeLists.txt') }}
+
+      - name: 打包产物
+        id: pkg
+        run: |
+          set -euo pipefail
+          VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
+          VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
+          NAME="telegram-${VN}-${VC}-arm64"
+          mkdir -p dist
+          cp TMessagesProj_App/build/outputs/apk/afat/release/app.apk "dist/${NAME}.apk"
+          # ABI 自检：lib 目录只许 arm64-v8a
+          act="$(unzip -l "dist/${NAME}.apk" | grep -oE 'lib/[^/]+/' | sort -u | paste -sd, -)"
+          [ "$act" = "lib/arm64-v8a/" ] || { echo "::error::ABI 不符：$act"; exit 1; }
+          (cd dist && sha256sum *.apk | tee sha256.txt)
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VN}.${VC}" >> "$GITHUB_OUTPUT"
+          echo "title=Telegram ${VN} (${VC})" >> "$GITHUB_OUTPUT"
+          {
+            echo "commit: \`$(git rev-parse HEAD)\`"
+            echo
+            echo "无混淆构建 · arm64-v8a · 自有签名"
+            echo
+            echo '```'
+            cat dist/sha256.txt
+            echo '```'
+          } > "$RUNNER_TEMP/RELEASENOTES.md"
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: dist/
+
+      - name: 发布 Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: ${{ steps.pkg.outputs.title }}
+          body_path: ${{ runner.temp }}/RELEASENOTES.md
+          files: |
+            dist/*.apk
+            dist/sha256.txt
