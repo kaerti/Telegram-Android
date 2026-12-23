@@ -115,9 +115,6 @@ jobs:
                       proj.android.buildTypes.all { bt ->
                           bt.minifyEnabled = false
                           bt.shrinkResources = false
-                        if (bt.name == 'release') {
-                            bt.applicationIdSuffix = '.web'
-                          }
                           println("[no-minify] ${proj.path} : ${bt.name}")
                       }
                   }
@@ -183,7 +180,7 @@ jobs:
           set -euo pipefail
           VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
           VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
-          NAME="telegram-${VN}-${VC}-arm64-web"
+          NAME="telegram-${VN}-${VC}-arm64"
           mkdir -p dist
           cp TMessagesProj_App/build/outputs/apk/afat/release/app.apk "dist/${NAME}.apk"
           # ABI 自检：lib 目录只许 arm64-v8a
