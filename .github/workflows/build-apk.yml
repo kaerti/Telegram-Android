@@ -162,7 +162,7 @@ jobs:
           ./gradlew --stacktrace \
             -I "$INIT_SCRIPT" \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
-            :TMessagesProj_App:assembleAfatRelease \
+            :TMessagesProj_App:assembleAfatStandalone \
             2>&1 | tee gradle-build.log
           grep -q "\[no-minify\] :TMessagesProj_App " gradle-build.log \
             || { echo "::error::无混淆注入未覆盖主模块"; exit 1; }
@@ -180,9 +180,9 @@ jobs:
           set -euo pipefail
           VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
           VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
-          NAME="telegram-${VN}-${VC}-arm64"
+          NAME="telegram-${VN}-${VC}-arm64-web"
           mkdir -p dist
-          cp TMessagesProj_App/build/outputs/apk/afat/release/app.apk "dist/${NAME}.apk"
+          cp TMessagesProj_App/build/outputs/apk/afat/standalone/app.apk "dist/${NAME}.apk"
           # ABI 自检：lib 目录只许 arm64-v8a
           act="$(unzip -l "dist/${NAME}.apk" | grep -oE 'lib/[^/]+/' | sort -u | paste -sd, -)"
           [ "$act" = "lib/arm64-v8a/" ] || { echo "::error::ABI 不符：$act"; exit 1; }
