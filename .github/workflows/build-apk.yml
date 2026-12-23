@@ -115,6 +115,9 @@ jobs:
                       proj.android.buildTypes.all { bt ->
                           bt.minifyEnabled = false
                           bt.shrinkResources = false
+                        if (bt.name == 'standalone') {
+                            bt.matchingFallbacks = ['release']
+                          }
                           println("[no-minify] ${proj.path} : ${bt.name}")
                       }
                   }
